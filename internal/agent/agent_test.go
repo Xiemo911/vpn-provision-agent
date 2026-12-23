@@ -19,7 +19,8 @@ import (
 type fakeServer struct {
 	mu         sync.Mutex
 	queue      []protocol.Action
-	resultCode int // status returned for /result; 0 means 200
+	resultCode int  // status returned for /result; 0 means 200
+	pollOffset *int // poll_offset_seconds sent with each poll; nil leaves it out
 	events     []string
 }
 
@@ -29,7 +30,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/agent/poll":
 		f.events = append(f.events, "poll")
-		resp := protocol.PollResponse{Actions: []protocol.Action{}}
+		resp := protocol.PollResponse{Actions: []protocol.Action{}, PollOffsetSeconds: f.pollOffset}
 		if len(f.queue) > 0 {
 			resp.Actions = f.queue[:1]
 			f.queue = f.queue[1:]
@@ -181,4 +182,62 @@ func TestProgressLinesAreSentDuringTheAction(t *testing.T) {
 		"progress a1 Step one", "progress a1 Step two",
 		"result a1 OK",
 		"poll")
+}
+
+func TestNextPollInWaitsForTheAgentsSlot(t *testing.T) {
+	minute := time.Minute
+	at := func(sec float64) time.Time {
+		// 2026-12-23 15:00:00 UTC is a whole minute in Unix time.
+		return time.Unix(1798038000, 0).Add(time.Duration(sec * float64(time.Second)))
+	}
+	cases := []struct {
+		now   float64
+		phase time.Duration
+		want  time.Duration
+	}{
+		{40, 12 * time.Second, 32 * time.Second},           // slot later this minute
+		{12, 12 * time.Second, 60 * time.Second},           // just polled at the slot
+		{11.5, 12 * time.Second, 60500 * time.Millisecond}, // slot too close: next one
+		{50, 12 * time.Second, 82 * time.Second},           // 22s away is under half a minute
+		{10, 12 * time.Second, 62 * time.Second},           // a new phase doesn't poll twice
+		{0, 0, 60 * time.Second},
+	}
+	for _, c := range cases {
+		if got := nextPollIn(at(c.now), minute, c.phase); got != c.want {
+			t.Errorf("now :%v, phase %s: got %s, want %s", c.now, c.phase, got, c.want)
+		}
+	}
+
+	// Every wait lands on the slot, between half and one and a half intervals.
+	for ms := 0; ms < 60000; ms += 250 {
+		now := at(float64(ms) / 1000)
+		got := nextPollIn(now, minute, 17*time.Second)
+		if got < 30*time.Second || got >= 90*time.Second || positionIn(now.Add(got), minute) != 17*time.Second {
+			t.Fatalf("now +%dms: wait %s doesn't land on :17 within 30-90s", ms, got)
+		}
+	}
+}
+
+func TestAgentPollsAtTheSecondTheServerGives(t *testing.T) {
+	f := &fakeServer{}
+	a := newTestAgent(t, f)
+	start := a.phase
+
+	// An older control server sends no offset: the agent keeps its own.
+	a.drain(context.Background())
+	if a.phase != start {
+		t.Fatalf("phase changed to %s without an offset from the server", a.phase)
+	}
+
+	for _, c := range []struct {
+		offset int
+		want   time.Duration
+	}{{17, 17 * time.Second}, {0, 0}, {75, 15 * time.Second}} {
+		offset := c.offset
+		f.set(func() { f.pollOffset = &offset })
+		a.drain(context.Background())
+		if a.phase != c.want {
+			t.Errorf("offset %d: phase %s, want %s", c.offset, a.phase, c.want)
+		}
+	}
 }

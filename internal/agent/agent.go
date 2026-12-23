@@ -35,6 +35,11 @@ type Agent struct {
 
 	// lastHeal is when a dead AmneziaWG daemon was last restarted.
 	lastHeal time.Time
+
+	// phase is where in each poll interval this agent polls (Unix time
+	// modulo the interval). It starts as the moment the agent started, and
+	// follows the control server's poll_offset_seconds once it sends one.
+	phase time.Duration
 }
 
 // healRetryDelay spaces out restarts of a dead AmneziaWG daemon, so one that
@@ -59,6 +64,7 @@ var reportRetryDelay = 5 * time.Second
 func New(cfg *config.Config, version, hostname string) *Agent {
 	mgr := xray.New(cfg.XrayConfigPath)
 	awgMgr := amneziawg.New(cfg.AmneziaWGConfigPath)
+	now := time.Now()
 	return &Agent{
 		cfg:        cfg,
 		api:        api.New(cfg.ServerURL, cfg.Token, cfg.AgentID),
@@ -67,7 +73,8 @@ func New(cfg *config.Config, version, hostname string) *Agent {
 		amneziawg:  awgMgr,
 		version:    version,
 		hostname:   hostname,
-		startTime:  time.Now(),
+		startTime:  now,
+		phase:      positionIn(now, cfg.PollInterval()),
 	}
 }
 
@@ -78,17 +85,49 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Poll once immediately so a fresh agent registers without waiting.
 	a.drain(ctx)
 
-	ticker := time.NewTicker(a.cfg.PollInterval())
-	defer ticker.Stop()
-
 	for {
+		timer := time.NewTimer(nextPollIn(time.Now(), a.cfg.PollInterval(), a.phase))
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			log.Printf("agent shutting down")
 			return nil
-		case <-ticker.C:
+		case <-timer.C:
 			a.drain(ctx)
 		}
+	}
+}
+
+// positionIn returns where t falls within a repeating interval: Unix time
+// modulo the interval.
+func positionIn(t time.Time, interval time.Duration) time.Duration {
+	return time.Duration(t.UnixNano() % int64(interval))
+}
+
+// nextPollIn returns how long to wait from now until the next poll slot: the
+// next moment whose position in the interval is phase. A drain has just
+// polled, so a slot less than half an interval away is skipped; that also
+// keeps a new phase from the control server from causing an extra poll. The
+// wait is between half an interval and one and a half intervals.
+func nextPollIn(now time.Time, interval, phase time.Duration) time.Duration {
+	wait := phase - positionIn(now, interval)
+	for wait < interval/2 {
+		wait += interval
+	}
+	return wait
+}
+
+// setPollOffset moves this agent's poll slot to the second the control
+// server gave it.
+func (a *Agent) setPollOffset(seconds int) {
+	interval := a.cfg.PollInterval()
+	phase := time.Duration(seconds) * time.Second % interval
+	if phase < 0 {
+		phase += interval
+	}
+	if phase != a.phase {
+		log.Printf("polling at %s past each %s, as the control server asks", phase, interval)
+		a.phase = phase
 	}
 }
 
@@ -129,6 +168,9 @@ func (a *Agent) tick(ctx context.Context) bool {
 			log.Printf("poll error: %v", err)
 		}
 		return false
+	}
+	if resp.PollOffsetSeconds != nil {
+		a.setPollOffset(*resp.PollOffsetSeconds)
 	}
 	if len(resp.Actions) == 0 {
 		return false

@@ -32,6 +32,11 @@ type AgentStatus struct {
 // PollResponse is returned by the control server with any pending work.
 type PollResponse struct {
 	Actions []Action `json:"actions"`
+	// PollOffsetSeconds, when set, is the second within each poll interval
+	// (Unix time modulo the interval) this agent should poll at. The control
+	// server gives each agent its own, so they don't all poll at once. Older
+	// control servers leave it out, and the agent keeps its own timing.
+	PollOffsetSeconds *int `json:"poll_offset_seconds,omitempty"`
 }
 
 // Action is a single unit of work handed to the agent.
